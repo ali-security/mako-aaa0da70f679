@@ -2,24 +2,28 @@ name: Run tests
 
 on:
   # run on push in main or rel_* branches excluding changes are only on doc or example folders
-  push:
-    branches:
-      - main
-      - "rel_*"
-      # branches used to test the workflow
-      - "workflow_test_*"
-    paths-ignore:
-      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest selector to scope the run (empty runs the full suite)"
+        required: false
+        default: ""
+
+env:
+  # resolve every pip install against PyPI as it was at the 1.2.4 release
+  PIP_INDEX_URL: https://:2022-11-15T14:37:53.675556Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   run-test:
     name: ${{ matrix.python-version }}-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 40
     strategy:
       # run this job using this matrix
       matrix:
         os:
-          - "ubuntu-latest"
+          - "ubuntu-24.04"
           - "windows-latest"
           - "macos-latest"
         python-version:
@@ -33,25 +37,89 @@ jobs:
           # See https://github.com/bbangert/beaker/pull/213
           - os: "windows-latest"
             python-version: "3.10"
+          # actions/setup-python serves no 3.7 on these runners; re-added below
+          - os: "ubuntu-24.04"
+            python-version: "3.7"
+          - os: "macos-latest"
+            python-version: "3.7"
+
+        include:
+          - os: "ubuntu-24.04"
+            python-version: "3.7"
+            container: "python:3.7-bookworm"
+          - os: "macos-15-intel"
+            python-version: "3.7"
 
       fail-fast: false
 
     # steps to run in each job. Some are github actions, others run shell commands
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
+
+      - name: Trust the checkout inside the container
+        if: matrix.container != ''
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Set up python
-        uses: actions/setup-python@v2
+        if: matrix.container == ''
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           architecture: ${{ matrix.architecture }}
+          cache: pip
+          cache-dependency-path: tox.ini
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --upgrade tox setuptools
+          # the ubuntu toolcache Python preinstalls setuptools 79, which the
+          # release-date packaging 21.3 cannot drive; use the release-date one
+          pip install --upgrade tox "setuptools==65.5.1"
           pip list
 
       - name: Run tests
-        run: tox
+        run: tox -- -rfEsxX ${{ inputs.test-filter }}
+
+  build-dist:
+    name: build-sdist-and-wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: setup.cfg
+
+      - name: Render the HTML docs into doc/ (the sdist ships them)
+        run: |
+          python -m pip install sphinx==5.3.0 docutils==0.19 \
+            "git+https://github.com/sqlalchemyorg/changelog.git@66e3e124386550e1d6c5c1b3a7a88b9d3dc2046a" \
+            "git+https://github.com/sqlalchemyorg/sphinx-paramlinks.git@31220524adf33128860806f9c19c06f9f28fa04e" \
+            "git+https://github.com/sqlalchemyorg/zzzeeksphinx.git@4ce5455e281bf27e9609af6f12358fe680dc193d"
+          make -C doc/build dist-html
+
+      - name: Build sdist
+        run: |
+          python -m pip install setuptools==59.8.0 wheel==0.38.4
+          python setup.py egg_info -b "" sdist
+
+      - name: Build wheel from the sdist
+        run: |
+          python -m pip install build
+          mkdir sdist-src
+          tar xzf dist/*.tar.gz -C sdist-src
+          python -m build --wheel --outdir dist sdist-src/*/
+          ls -l dist
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
